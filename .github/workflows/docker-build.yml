@@ -2,131 +2,78 @@ name: Build and Push Multi-Arch Image
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing Git tag to rebuild (leave blank for a branch build)
+        type: string
   push:
     branches: [ main, dev, qbit-session, feat/*, fix/*, hotfix/* ]
     tags:
       - 'v*'
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
-  PLATFORMS: linux/amd64,linux/arm64
+# Serialize semantic-release and all writers of the stable image aliases.
+concurrency:
+  group: ${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.release_tag != '') && 'qsticky-stable-images' || format('qsticky-image-{0}', github.ref) }}
+  queue: max
 
 jobs:
-  build:
+  branch-image:
+    if: github.ref_type == 'branch' && !inputs.release_tag && !github.event.deleted
+    uses: ./.github/workflows/publish-image.yml
+    permissions:
+      contents: read
+      packages: write
+
+  semantic-release:
+    needs: branch-image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       issues: write
-      packages: write
       pull-requests: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      revision: ${{ steps.release.outputs.revision }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Set up Node.js
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
 
-      - name: Install release tooling
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        run: npm ci
-
-      - name: Preview next semantic release
-        id: release_preview
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          output="$(npx semantic-release --dry-run --no-ci 2>&1 || true)"
-          printf '%s\n' "$output"
-
-          if printf '%s\n' "$output" | grep -q "There are no relevant changes, so no new version is released."; then
-            echo "release_needed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          version="$(printf '%s\n' "$output" | sed -nE 's/.*The next release version is ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | tail -n 1)"
-
-          if [ -z "$version" ]; then
-            echo "Unable to determine the next release version from semantic-release output." >&2
-            exit 1
-          fi
-
-          echo "release_needed=true" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Prepare automated release tags
-        id: release_tags
-        if: steps.release_preview.outputs.release_needed == 'true'
-        run: |
-          version="${{ steps.release_preview.outputs.version }}"
-          image_name="${GITHUB_REPOSITORY,,}"
-          major="${version%%.*}"
-          minor="${version#*.}"
-          minor="${minor%%.*}"
-
-          {
-            echo "tags<<EOF"
-            echo "${{ env.REGISTRY }}/${image_name}:${version}"
-            echo "${{ env.REGISTRY }}/${image_name}:${major}.${minor}"
-            echo "${{ env.REGISTRY }}/${image_name}:${major}"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Normalize image name
-        id: image_name
-        run: echo "value=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Gather Docker metadata
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.REGISTRY }}/${{ steps.image_name.outputs.value }}
-          tags: |
-              type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-              type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
-              type=raw,value=qbit-session,enable=${{ github.ref == 'refs/heads/qbit-session' }}
-              type=sha,format=short,enable=${{ startsWith(github.ref, 'refs/heads/') }}
-              type=semver,pattern={{version}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-              type=semver,pattern={{major}}.{{minor}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-              type=semver,pattern={{major}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: ${{ env.PLATFORMS }}
-          push: true
-          tags: |
-            ${{ steps.meta.outputs.tags }}
-            ${{ steps.release_tags.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            GIT_COMMIT=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - run: npm ci
 
       - name: Create semantic release
-        if: steps.release_preview.outputs.release_needed == 'true'
+        id: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx semantic-release
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync } from 'node:fs';
+          import semanticRelease from 'semantic-release';
+
+          const result = await semanticRelease();
+          if (result) {
+            const { gitTag, gitHead } = result.nextRelease;
+            appendFileSync(process.env.GITHUB_OUTPUT, `tag=${gitTag}\nrevision=${gitHead}\n`);
+          }
+          JS
+
+  release-image:
+    needs: semantic-release
+    # Manual tag builds have no semantic-release job.
+    if: |
+      !cancelled() && !github.event.deleted &&
+      ((needs.semantic-release.result == 'success' && needs.semantic-release.outputs.tag != '') ||
+        github.ref_type == 'tag' || inputs.release_tag != '')
+    uses: ./.github/workflows/publish-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      tag: ${{ needs.semantic-release.outputs.tag || inputs.release_tag || github.ref_name }}
+      expected_revision: ${{ needs.semantic-release.outputs.revision || (!inputs.release_tag && github.sha) || '' }}
