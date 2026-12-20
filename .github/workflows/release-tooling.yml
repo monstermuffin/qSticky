@@ -1,0 +1,28 @@
+name: Release tooling
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release-tooling.yml'
+      - '.github/workflows/docker-build.yml'
+      - '.releaserc.json'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'test/release-notes.test.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  release-notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --engine-strict
+      - run: npm run test:release
