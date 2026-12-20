@@ -1,9 +1,17 @@
 {
     "$schema": "https://docs.renovatebot.com/renovate-schema.json",
     "extends": [
-      "config:base"
+      "config:recommended"
     ],
     "packageRules": [
+      {
+        "matchCategories": ["python"],
+        "enabled": true
+      },
+      {
+        "matchCategories": ["docker"],
+        "enabled": true
+      },
       {
         "matchUpdateTypes": ["minor", "patch"],
         "matchCurrentVersion": "!/^0/",
@@ -24,20 +32,16 @@
         "allowedVersions": "<3.14"
       }
     ],
-    "docker": {
-      "enabled": true
-    },
     "pip_requirements": {
-      "enabled": true
-    },
-    "python": {
       "enabled": true
     },
     "schedule": ["at any time"],
     "timezone": "UTC",
     "labels": ["dependencies"],
     "semanticCommits": "enabled",
-    "dependencyDashboard": true,
+    "dependencyDashboard": {
+      "enabled": true
+    },
     "prHourlyLimit": 0,
     "prConcurrentLimit": 0,
     "vulnerabilityAlerts": {
