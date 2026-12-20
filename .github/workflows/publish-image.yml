@@ -1,0 +1,121 @@
+name: Publish container image
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        default: ''
+      expected_revision:
+        type: string
+        default: ''
+
+env:
+  REGISTRY: ghcr.io
+  PLATFORMS: linux/amd64,linux/arm64
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ (inputs.tag != '' && github.event.repository.default_branch) || github.sha }}
+          fetch-depth: ${{ inputs.tag != '' && '0' || '1' }}
+
+      - name: Select source and image aliases
+        id: source
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+        run: |
+          if [[ -n "$RELEASE_TAG" ]]; then
+            ref="refs/tags/$RELEASE_TAG"
+            if [[ "$RELEASE_TAG" != v* || "$RELEASE_TAG" == *+* ]] || ! git check-ref-format "$ref"; then
+              echo "Expected a v-prefixed version tag without build metadata." >&2
+              exit 1
+            fi
+
+            revision=$(git rev-parse --verify "$ref^{commit}")
+            if [[ -n "$EXPECTED_REVISION" && "$revision" != "$(git rev-parse --verify "$EXPECTED_REVISION^{commit}")" ]]; then
+              echo "Git tag $RELEASE_TAG no longer points at the expected commit." >&2
+              exit 1
+            fi
+            git checkout --detach "$revision"
+
+            # Use the highest stable Git tag for each rolling alias, even on older retries.
+            number='0|[1-9][0-9]*'
+            if [[ "$RELEASE_TAG" =~ ^v($number)\.($number)\.($number)$ ]]; then
+              major=${BASH_REMATCH[1]}
+              minor=${BASH_REMATCH[2]}
+              tags=$(git tag --list 'v*' --sort=-version:refname)
+              stable_tags=$(awk '/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/' <<< "$tags")
+
+              if [[ "$RELEASE_TAG" == "$(awk 'NR == 1' <<< "$stable_tags")" ]]; then
+                echo "latest=true" >> "$GITHUB_OUTPUT"
+              fi
+              if [[ "$RELEASE_TAG" == "$(awk -v prefix="v$major." 'index($0, prefix) == 1 {print; exit}' <<< "$stable_tags")" ]]; then
+                echo "major=true" >> "$GITHUB_OUTPUT"
+              fi
+              if [[ "$RELEASE_TAG" == "$(awk -v prefix="v$major.$minor." 'index($0, prefix) == 1 {print; exit}' <<< "$stable_tags")" ]]; then
+                echo "minor=true" >> "$GITHUB_OUTPUT"
+              fi
+            fi
+          elif [[ "$GITHUB_REF" == refs/heads/dev || "$GITHUB_REF" == refs/heads/qbit-session ]]; then
+            # An older run can still publish its SHA tag after a branch has moved.
+            remote_ref=$(git ls-remote origin "$GITHUB_REF")
+            if [[ "$remote_ref" == "$GITHUB_SHA"$'\t'"$GITHUB_REF" ]]; then
+              echo "branch_alias=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "image=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Gather Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.source.outputs.image }}
+          flavor: latest=false
+          tags: |
+            type=sha,format=short,enable=${{ inputs.tag == '' }}
+            type=raw,value=${{ steps.source.outputs.branch_alias }},enable=${{ steps.source.outputs.branch_alias != '' }}
+            type=semver,pattern={{version}},value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }},enable=${{ steps.source.outputs.minor == 'true' }}
+            type=semver,pattern={{major}},value=${{ inputs.tag }},enable=${{ steps.source.outputs.major == 'true' }}
+            type=raw,value=latest,enable=${{ steps.source.outputs.latest == 'true' }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
+
+      - name: Require image tags
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: test -n "$IMAGE_TAGS"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_COMMIT=${{ steps.source.outputs.revision }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
