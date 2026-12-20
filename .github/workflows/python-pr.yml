@@ -1,0 +1,31 @@
+name: Python PR verification
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/python-pr.yml'
+      - 'Dockerfile'
+      - 'requirements.txt'
+      - 'qsticky/**'
+      - 'tests/smoke.py'
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Build and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build qSticky image
+        run: docker build --tag qsticky:pr .
+      - name: Check dependency integrity and port sync
+        run: |
+          docker run --rm --network none \
+            --volume "${{ github.workspace }}/tests/smoke.py:/smoke.py:ro" \
+            --env PYTHONPATH=/app qsticky:pr \
+            sh -ec 'python -m pip check && python /smoke.py'
